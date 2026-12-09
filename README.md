@@ -19,6 +19,7 @@ npm install git+https://github.com/yoshigoto/dns-self-resolver.git
 - `queryDirectlyUDP` / `queryDirectlyTCP`: 指定した DNS サーバーへ直接問い合わせます。EDNS、応答がない場合の UDP 再送、FORMERR を受けた場合の EDNS なし再試行、UDP 応答が切り詰められた場合の TCP フォールバックに対応しています。
 - `resolveRecordFromRoot`: ルートサーバーから委任をたどり、指定したレコードを解決します。CNAME の追跡、サーバー候補の切り替え、問い合わせ予算、キャンセルに対応しています。
 - `resolveServerIPs` / `resolveHostnameIPv4Self` / `resolveHostnameIPv6Self`: ネームサーバー名の IP アドレスを、ルートからたどって解決します。glue がない場合は再帰的に解決します。
+- `resolveServerIPsDetailed`: NS 名のアドレスと、解決中に観測した循環依存の経路を返します。
 - `resolveRecordFromServer`: 指定した DNS サーバーからレコードを取得します。
 - `resolveDnsServerAddressByType` / `resolveDnsServerAddress`: DNS サーバー名を指定したアドレス種別で解決します。後者は IPv4 を優先し、取得できない場合は IPv6 を試します。
 - `getReferralAddressRecords` / `isInBailiwickGlue` など: 委任応答から利用可能な glue を判定します。
@@ -73,6 +74,26 @@ const addresses = await resolveRecordFromRoot('example.com', 'A', cache, {
 ```
 
 `queryOptions.timeoutMs` は 1 回の問い合わせのタイムアウトです。解決処理全体を中断するには `signal` を指定してください。中断すると進行中のソケットを閉じ、後続サーバーへの再試行も停止します。`Promise.race` だけでは、タイムアウト後も内部の問い合わせが続くことがあります。
+
+### NS 名の循環依存の診断
+
+```js
+import { resolveServerIPsDetailed } from 'dns-self-resolver';
+
+const { addresses, circularDependencies } = await resolveServerIPsDetailed('ns.a.example', {
+  dnsResponseCache: new Map()
+});
+// 例: circularDependencies = [[
+//   { zone: 'a.example', nsName: 'ns.b.example' },
+//   { zone: 'b.example', nsName: 'ns.a.example' }
+// ]]
+```
+
+`addresses` は `resolveServerIPs` と同じ IP アドレス配列または `null` です。`circularDependencies` は、同じ NS 名を解決経路上で再び必要としたときの経路の配列です。各要素は、委任された `zone` の到達に解決を試みた `nsName` を示し、名前は小文字・末尾ドットなしです。複数ゾーン間の循環だけでなく、同一ゾーン内の自己依存も含みます。同じ経路は重複しません。
+
+これは実際に試した経路の観測結果であり、ゾーン全体の網羅的な依存関係ではありません。別の候補で解決に成功しても循環が記録される場合があります。一方、使用可能な glue や `knownAddresses` がある場合、優先候補の成功、深さ・問い合わせの上限、中断などによって、循環経路を試さず空になる場合があります。空配列は循環が存在しないことの証明ではありません。`gluePolicy` や宛先ポリシーなどは通常の解決と同じです。
+
+診断では経路情報を持たない NS アドレスキャッシュと並行解決の合流を使わず、同キャッシュへの保存もしません。そのため通常の `resolveServerIPs` より問い合わせが増えることがあります。DNS 応答キャッシュと問い合わせ予算は通常どおり利用します。
 
 ### ルートサーバーの選択
 

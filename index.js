@@ -1095,6 +1095,7 @@ const nameserverIpCache = new Map();
 const ADDRESS_FAMILIES = ['A', 'AAAA'];
 // 同一ホスト名・ポリシー・アドレス種別 (A / AAAA / ANY) の並行解決合流用 (Singleflight)
 const inFlightNameserverResolutions = new Map();
+const resolutionDiagnostics = Symbol('resolutionDiagnostics');
 
 // 結果に影響する呼び出し側固有の差し替え (knownAddresses やクエリ関数) ごとにキャッシュを分離し、
 // ある呼び出し元が持ち込んだアドレスが別の呼び出し元の解決結果を汚染しないようにする
@@ -1372,11 +1373,21 @@ async function resolveFromRootDetailed(name, qType, dnsResponseCache, dependenci
     restartFromRoot();
     const visitedNames = new Set([queryName]);
 
-    const resolveNsAddress = async (nsName) => {
-        const v4 = await resolveIPv4(nsName, nestedDependencies);
+    const resolveNsAddress = async (nsName, zone) => {
+        const diagnostics = dependencies[resolutionDiagnostics];
+        const nsDependencies = diagnostics
+            ? {
+                ...nestedDependencies,
+                [resolutionDiagnostics]: {
+                    ...diagnostics,
+                    path: [...diagnostics.path, { zone, nsName }]
+                }
+            }
+            : nestedDependencies;
+        const v4 = await resolveIPv4(nsName, nsDependencies);
         if (isIpLiteral(v4)) return v4;
         if (isAborted()) return null;
-        const v6 = await resolveIPv6(nsName, nestedDependencies);
+        const v6 = await resolveIPv6(nsName, nsDependencies);
         return isIpLiteral(v6) ? v6 : null;
     };
 
@@ -1390,7 +1401,7 @@ async function resolveFromRootDetailed(name, qType, dnsResponseCache, dependenci
             }
             const ip = isIpLiteral(candidate.ip)
                 ? candidate.ip
-                : (candidate.nsName ? await resolveNsAddress(candidate.nsName) : null);
+                : (candidate.nsName ? await resolveNsAddress(candidate.nsName, candidate.zone) : null);
             if (ip) {
                 if (filterAllowedAddresses([ip], dependencies).length === 0) continue;
                 if (budget.remaining <= 0) {
@@ -1605,6 +1616,18 @@ async function resolveNameserverAddresses(normalized, dependencies, family) {
 
     const resolvingStack = dependencies.resolvingStack || new Set();
     if (resolvingStack.has(normalized)) {
+        const diagnostics = dependencies[resolutionDiagnostics];
+        if (diagnostics) {
+            const previous = diagnostics.path.slice(0, -1).findIndex(step => step.nsName === normalized);
+            const cycle = diagnostics.path.slice(previous + 1);
+            if (cycle.length > 0) {
+                const key = JSON.stringify(cycle);
+                if (!diagnostics.keys.has(key)) {
+                    diagnostics.keys.add(key);
+                    diagnostics.cycles.push(cycle);
+                }
+            }
+        }
         markLimitHit(dependencies);
         return null; // 循環参照 (グルーレコード不足の可能性)
     }
@@ -1615,7 +1638,8 @@ async function resolveNameserverAddresses(normalized, dependencies, family) {
     const families = family === 'ANY' ? ADDRESS_FAMILIES : [family];
     const includeBlockedAddresses = family === 'ANY' && dependencies.includeBlockedAddresses === true;
     // 必要な種別がすべてキャッシュ済み (解決失敗の記録を含む) で、使えるアドレスが 1 つもなければ再解決しない
-    const knownEntries = families.map(type => getFamilyCacheEntry(normalized, gluePolicy, scope, type));
+    const diagnostics = dependencies[resolutionDiagnostics];
+    const knownEntries = families.map(type => diagnostics ? null : getFamilyCacheEntry(normalized, gluePolicy, scope, type));
     if (knownEntries.every(Boolean)) {
         const knownIps = knownEntries.flatMap(entry => entry.ips);
         const usableIps = includeBlockedAddresses ? knownIps : filterAllowedAddresses(knownIps, dependencies);
@@ -1623,7 +1647,7 @@ async function resolveNameserverAddresses(normalized, dependencies, family) {
     }
     const queryBudget = dependencies.queryBudget ?? dependencies.queryOptions?.queryBudget;
     const resolutionKey = `${getNameserverResolutionKey(normalized, gluePolicy, scope)}|${family}|includeBlocked:${includeBlockedAddresses ? 1 : 0}|budget:${getIdentity(queryBudget)}`;
-    const shareInFlight = !dependencies.signal && !dependencies.queryOptions?.signal;
+    const shareInFlight = !diagnostics && !dependencies.signal && !dependencies.queryOptions?.signal;
     if (shareInFlight && inFlightNameserverResolutions.has(resolutionKey)) {
         const shared = await inFlightNameserverResolutions.get(resolutionKey);
         // 合流先の失敗は別の解決経路の上限による打ち切りかもしれないため、呼び出し側でキャッシュさせない
@@ -1643,7 +1667,7 @@ async function resolveNameserverAddresses(normalized, dependencies, family) {
         const dnsResponseCache = dependencies.dnsResponseCache || dependencies.cache || new Map();
         // ANY で片方の種別だけがキャッシュ済みなら、それを再利用して欠けている種別だけを解決する
         const cachedEntries = families.map((type) => {
-            const entry = family === 'ANY' ? getFamilyCacheEntry(normalized, gluePolicy, scope, type) : null;
+            const entry = family === 'ANY' && !diagnostics ? getFamilyCacheEntry(normalized, gluePolicy, scope, type) : null;
             return entry && !entry.failed ? entry : null;
         });
         const reusedEntries = cachedEntries.every(Boolean) ? [] : cachedEntries.filter(Boolean);
@@ -1669,7 +1693,7 @@ async function resolveNameserverAddresses(normalized, dependencies, family) {
             );
             // 権威応答で確定した種別だけを保存する。一時的な失敗で空になった種別は保存せず、次回に再解決させる。
             // ただし使えるアドレスが 1 つも無い場合は、失敗した種別も短時間記録して再解決の繰り返しを防ぐ
-            results.forEach((result, index) => {
+            if (!diagnostics) results.forEach((result, index) => {
                 if (result.definitive) {
                     cacheFamilyIPs(normalized, qTypes[index], recordsByType[index], ttlMs, gluePolicy, scope);
                 } else if (isConclusive && allowedIps.length === 0) {
@@ -1679,7 +1703,7 @@ async function resolveNameserverAddresses(normalized, dependencies, family) {
             return includeBlockedAddresses ? ips : (allowedIps.length > 0 ? allowedIps : null);
         }
         // 上限や中断で打ち切られた失敗は経路依存のためキャッシュせず、確定的な失敗のみ短時間キャッシュする
-        if (isConclusive) {
+        if (isConclusive && !diagnostics) {
             results.forEach((result, index) => {
                 if (result.definitive) {
                     // 権威応答で不在が確定した種別 (NODATA / NXDOMAIN)
@@ -1712,7 +1736,8 @@ export async function resolveHostnameIPv4Self(hostname, dependencies = {}) {
     const allowedKnown = filterAllowedAddresses(known || [], dependencies);
     if (allowedKnown.length > 0) return allowedKnown[0];
 
-    const cached = getCachedFamilyIPs(normalized, gluePolicy, getCacheScope(dependencies), ['A']);
+    const cached = dependencies[resolutionDiagnostics]
+        ? null : getCachedFamilyIPs(normalized, gluePolicy, getCacheScope(dependencies), ['A']);
     const cachedV4 = filterAllowedAddresses(cached || [], dependencies)[0];
     if (cachedV4) return cachedV4;
 
@@ -1732,7 +1757,8 @@ export async function resolveHostnameIPv6Self(hostname, dependencies = {}) {
     const allowedKnown = filterAllowedAddresses(known || [], dependencies);
     if (allowedKnown.length > 0) return allowedKnown[0];
 
-    const cached = getCachedFamilyIPs(normalized, gluePolicy, getCacheScope(dependencies), ['AAAA']);
+    const cached = dependencies[resolutionDiagnostics]
+        ? null : getCachedFamilyIPs(normalized, gluePolicy, getCacheScope(dependencies), ['AAAA']);
     const cachedV6 = filterAllowedAddresses(cached || [], dependencies)[0];
     if (cachedV6) return cachedV6;
 
@@ -1756,8 +1782,15 @@ export async function resolveServerIPs(nsName, dependencies = {}) {
     if (allowedKnown.length > 0) return allowedKnown;
 
     // getCachedNameserverIPs は同じ基準で選別済みの一覧 (空なら null) を返す
-    const cached = getCachedNameserverIPs(normalized, gluePolicy, dependencies);
+    const cached = dependencies[resolutionDiagnostics] ? null : getCachedNameserverIPs(normalized, gluePolicy, dependencies);
     if (cached) return cached;
 
     return resolveNameserverAddresses(normalized, dependencies, 'ANY');
+}
+
+// 観測した循環経路を返すため、経路情報を持たない NS アドレスキャッシュと並行解決を利用しない。
+export async function resolveServerIPsDetailed(nsName, dependencies = {}) {
+    const diagnostics = { path: [], cycles: [], keys: new Set() };
+    const addresses = await resolveServerIPs(nsName, { ...dependencies, [resolutionDiagnostics]: diagnostics });
+    return { addresses, circularDependencies: diagnostics.cycles };
 }
